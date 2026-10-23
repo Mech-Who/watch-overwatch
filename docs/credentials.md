@@ -22,6 +22,8 @@
 
 ## 步骤
 
+> 以下 `token` 获取方法已经过时，建议参考：[AddOneSecondL/Overstats token获取指南](https://github.com/AddOneSecondL/Overstats/blob/main/Faststart.md) ，可以考虑从这个项目找 `token 甚至是 `role_id`。
+
 ### 1. 打开大神官网并登录
 
 在浏览器打开 <https://ds.163.com/> 并登录。**后面的操作都在这个主站页面里做。**
