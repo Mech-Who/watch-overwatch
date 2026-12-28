@@ -181,7 +181,7 @@ class _GrowthPageState extends State<GrowthPage> {
     }
     if (!data.enabled || data.points.isEmpty) {
       return EmptyState(
-        icon: Icons.trending_up,
+        icon: Icons.trending_up_sharp,
         title: tr.analysis.noGrowthMatches(mode.label),
         body: data.listed == 0
             ? tr.analysis.readMatchListFirst
@@ -232,7 +232,7 @@ class _GrowthPageState extends State<GrowthPage> {
               ),
             AppButton(
               tr.compare.compareTime,
-              icon: Icons.compare_arrows,
+              icon: Icons.compare_arrows_sharp,
               quiet: !_compare,
               primary: _compare,
               tooltip: tr.compare.compareTimeTip,
@@ -272,10 +272,6 @@ class _GrowthPageState extends State<GrowthPage> {
           tr.analysis.confidenceMeaning,
           style: Ty.meta.copyWith(color: c.textSecondary),
         ),
-        Text(
-          tr.analysis.pValueNote,
-          style: Ty.meta.copyWith(color: c.textSecondary),
-        ),
         for (final m in shown) ...[
           const SizedBox(height: Sp.betweenSections),
           Shareable(
@@ -311,16 +307,24 @@ class _TrendCard extends StatelessWidget {
     final c = context.c;
     final g = this.g;
     final (text, icon, color) = switch (g?.trend) {
-      null => (tr.analysis.trendTooFew(m.card), Icons.remove, c.textSecondary),
-      Trend.up => (tr.analysis.trendUp(m.card), Icons.trending_up, c.positive),
+      null => (
+        tr.analysis.trendTooFew(m.card),
+        Icons.remove_sharp,
+        c.textSecondary,
+      ),
+      Trend.up => (
+        tr.analysis.trendUp(m.card),
+        Icons.trending_up_sharp,
+        c.positive,
+      ),
       Trend.down => (
         tr.analysis.trendDown(m.card),
-        Icons.trending_down,
+        Icons.trending_down_sharp,
         c.negative,
       ),
       Trend.flat => (
         tr.analysis.trendFlat(m.card),
-        Icons.trending_flat,
+        Icons.trending_flat_sharp,
         c.textSecondary,
       ),
     };
@@ -353,7 +357,12 @@ class _TrendCard extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                 ),
                 const SizedBox(height: Sp.hairline),
-                Text(p, style: Ty.body.copyWith(color: c.textSecondary)),
+                Text(
+                  p,
+                  style: Ty.body.copyWith(color: c.textSecondary),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ],
             ),
           ),
@@ -410,7 +419,7 @@ class _MeasureChart extends StatelessWidget {
       p.hero?.label ?? p.role.label,
       p.outcome.label,
       m.noteOf(p),
-    ].where((s) => s.isNotEmpty).join(' · ');
+    ].where((s) => s.isNotEmpty).join(tr.common.sep);
 
     final known = values.whereType<double>();
     return Panel(

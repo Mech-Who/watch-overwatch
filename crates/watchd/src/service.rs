@@ -36,6 +36,9 @@ pub(crate) struct PlayerSession {
     pub identity: Value,
     created: Instant,
     cache: Arc<QueryCache>,
+    /// The name it was looked up by, normalized and lower-cased: a second lookup of the
+    /// same name reuses this session instead of asking 大神 again.
+    looked_up: String,
 }
 
 fn error(kind: &'static str, message: &str) -> Failure {
@@ -120,11 +123,36 @@ pub(crate) struct SearchInput {
     name: String,
 }
 
+/// One lookup at a time per name: requests for the same name that arrive together wait
+/// for the first and then reuse its session.
+static LOOKUPS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    std::sync::LazyLock::new(Default::default);
+
 pub(crate) async fn search_player(
     State(s): State<AppState>,
     Json(input): Json<SearchInput>,
 ) -> Response {
-    let (token, identity) = match collect::search_player(s.client.as_ref(), &input.name).await {
+    let key = collect::normalize_battletag(&input.name)
+        .unwrap_or_else(|| input.name.trim().to_string())
+        .to_lowercase();
+    let gate = LOOKUPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key.clone())
+        .or_default()
+        .clone();
+    let _one_at_a_time = gate.lock().await;
+    {
+        let sessions = s.sessions.lock().await;
+        if let Some((id, session)) = sessions
+            .iter()
+            .filter(|(_, p)| p.created.elapsed() < SESSION_TTL)
+            .find(|(_, p)| p.looked_up == key)
+        {
+            return Json(json!({"session":id,"identity":session.identity})).into_response();
+        }
+    }
+    let (token, identity) = match find_player(&s, &input.name, &key).await {
         Ok(found) => found,
         Err(e) => return fail(e).into_response(),
     };
@@ -152,9 +180,37 @@ pub(crate) async fn search_player(
             identity: identity.clone(),
             created: Instant::now(),
             cache: Arc::new(Mutex::new(HashMap::new())),
+            looked_up: key,
         },
     );
     Json(json!({"session":id,"identity":identity})).into_response()
+}
+
+/// Who `name` is, asking 大神 as little as possible: the account's own card, then a
+/// stored match shared with that player, and only then the name search.
+async fn find_player(s: &AppState, name: &str, key: &str) -> Result<(String, Value), Failure> {
+    let client = s.client.as_ref();
+    if collect::normalize_battletag(name).is_none() {
+        return collect::search_player(client, name).await;
+    }
+    if let Ok((token, identity)) = collect::account_player(client).await {
+        if identity["name"]
+            .as_str()
+            .is_some_and(|n| n.to_lowercase() == key)
+        {
+            return Ok((token, identity));
+        }
+        if let (Some(store), Some(me)) = (&s.store, subject_id(&identity)) {
+            for (mode, match_id, bnet_id) in store.shared_matches(&me, key) {
+                if let Ok(Some(found)) =
+                    collect::co_player(client, &token, mode, &match_id, &bnet_id).await
+                {
+                    return Ok(found);
+                }
+            }
+        }
+    }
+    collect::search_player(client, name).await
 }
 
 #[derive(Deserialize)]
@@ -574,7 +630,8 @@ async fn history_view(
     Ok(view)
 }
 
-/// Fetches details for up to `limit` matches; failures are skipped.
+/// Details for up to `limit` matches: the ones kept in the local store as they are (with
+/// their rank snapshots), the rest fetched from 大神; failed fetches are skipped.
 async fn details_for(
     f: &SessionFetcher<'_>,
     s: &AppState,
@@ -585,6 +642,12 @@ async fn details_for(
 ) -> BTreeMap<String, MatchDetail> {
     let mut details = BTreeMap::new();
     for m in matches.iter().filter(|m| !m.id.is_empty()).take(limit) {
+        if let (Some(store), Some(subject)) = (s.store.as_ref(), subject)
+            && let Some(kept) = store.detail(m.kind.mode, &m.id, subject)
+        {
+            details.insert(m.id.clone(), kept.detail);
+            continue;
+        }
         let endpoint = m.kind.mode.match_info();
         if let Ok(v) = f
             .fetch(endpoint, collect::match_info_payload(token, &m.id))
@@ -603,6 +666,17 @@ async fn details_for(
         }
     }
     details
+}
+
+/// How complete an exported view is: read to the end, one page of the match list, a
+/// multi-page view (summary, sameplay) that stopped early, or a single provider answer.
+fn completeness_status(view: &str, extra: &Map<String, Value>) -> &'static str {
+    match extra.get("complete") {
+        Some(Value::Bool(true)) => "complete",
+        _ if view == "matches" => "page",
+        Some(_) => "partial",
+        None => "provider_snapshot",
+    }
 }
 
 pub(crate) fn subject_id(identity: &Value) -> Option<String> {
@@ -638,17 +712,8 @@ async fn build_export(s: &AppState, input: ViewInput) -> Result<Value, Failure> 
         BTreeMap::new()
     };
     let seasons = view.extra.get("seasons").and_then(Value::as_array);
-    let complete = view.extra.get("complete") == Some(&json!(true));
     let completeness = Completeness {
-        status: if complete {
-            "complete"
-        } else if input.view == "matches" {
-            "page"
-        } else if input.view == "summary" {
-            "partial"
-        } else {
-            "provider_snapshot"
-        },
+        status: completeness_status(&input.view, &view.extra),
         page_limit: view
             .extra
             .get("page_limit")
@@ -699,7 +764,7 @@ pub(crate) async fn player_replies(
         .as_array()
         .map_or(0, Vec::len);
     let text = format!(
-        "{} · {} 场可用记录 · {}",
+        "{}，{} 场可用记录，{}",
         document["records"]["player_name"]
             .as_str()
             .unwrap_or("玩家"),
@@ -750,12 +815,12 @@ pub(crate) async fn progress(
     }
 }
 
-/// What the strength cache holds.
+/// What the local store holds (match lists, details with their rank snapshots).
 pub(crate) async fn cache_stats(State(s): State<AppState>) -> Response {
     Json(json!({"store": s.store.as_ref().map(|c| c.stats())})).into_response()
 }
 
-/// Empties the strength cache (the next analysis fetches everything again).
+/// Empties the local store (the next read fetches everything again).
 pub(crate) async fn cache_clear(State(s): State<AppState>) -> Response {
     if let Some(c) = &s.store {
         c.clear();
@@ -834,7 +899,7 @@ async fn prepare_matches(
         cache: &player.cache,
         fresh: false,
     };
-    prepare_with(&fetcher, s, player, mode, rows, ratings).await;
+    prepare_with(&fetcher, s, player, mode, rows, ratings, None).await;
 }
 
 /// Reads the details of `rows` that are not stored and, with `ratings`, takes the rank
@@ -847,6 +912,7 @@ pub(crate) async fn prepare_with<F: Fetcher + Sync>(
     mode: Mode,
     rows: Vec<MatchSummary>,
     ratings: bool,
+    lookups: Option<Arc<std::sync::Mutex<watch_core::snapshot::Lookups>>>,
 ) {
     let plan = CollectPlan {
         modes: vec![mode],
@@ -860,6 +926,7 @@ pub(crate) async fn prepare_with<F: Fetcher + Sync>(
             .store
             .clone()
             .map(|c| c as std::sync::Arc<dyn watch_core::StrengthCache>),
+        lookups,
         ..CollectPlan::default()
     };
     let _ = tokio::time::timeout(
@@ -1035,11 +1102,10 @@ pub(crate) async fn player_overview(
             season: None,
         })
         .rows;
-    let current = s.catalog.current_season.get();
     let result = tokio::task::spawn_blocking(move || {
         // The findings also draw on lobby strength and the peer benchmarks, both from
         // what is stored: still no upstream request.
-        let inputs = PeerInputs::read(&store, &subject, mode, current);
+        let inputs = PeerInputs::read(&store, &subject, mode);
         let by_id: BTreeMap<String, MatchDetail> = inputs
             .mine
             .iter()
@@ -1215,7 +1281,7 @@ pub(crate) async fn player_ranks(
         .rows;
     let current = s.catalog.current_season.get();
     let result = tokio::task::spawn_blocking(move || {
-        let inputs = PeerInputs::read(&store, &subject, mode, current);
+        let inputs = PeerInputs::read(&store, &subject, mode);
         let by_id: BTreeMap<String, MatchDetail> = inputs
             .mine
             .iter()
@@ -1364,45 +1430,30 @@ pub(crate) async fn player_daily(
 }
 
 /// What the peer benchmarks and the overview's findings are worked out from: every stored
-/// detail of `mode`, the stored ranks of everyone in them, and the subject's own details.
+/// detail of `mode` (with the rank snapshots of everyone in them) and the subject's own.
 struct PeerInputs {
     details: Vec<MatchDetail>,
-    ratings: Vec<watch_core::ir::PlayerRating>,
     mine: Vec<MatchDetail>,
 }
 
 impl PeerInputs {
-    fn read(store: &crate::store::LocalStore, subject: &str, mode: Mode, current: u32) -> Self {
+    fn read(store: &crate::store::LocalStore, subject: &str, mode: Mode) -> Self {
         let details: Vec<MatchDetail> = store
             .all_details()
             .into_iter()
             .filter(|d| d.mode == mode && same_world(d, subject))
-            .collect();
-        let ids: std::collections::BTreeSet<String> = details
-            .iter()
-            .flat_map(|d| d.allies.iter().chain(&d.enemies))
-            .filter_map(|p| p.bnet_id.clone())
-            .collect();
-        let ratings = ids
-            .iter()
-            .map(|id| collect::stored_rating(store, id, current))
             .collect();
         let mine = details
             .iter()
             .filter(|d| d.subject().and_then(|p| p.bnet_id.as_deref()) == Some(subject))
             .cloned()
             .collect();
-        Self {
-            details,
-            ratings,
-            mine,
-        }
+        Self { details, mine }
     }
 
     fn benchmarks(&self, subject: &str, mode: Mode) -> Vec<watch_core::benchmark::HeroBench> {
-        let own = self.ratings.iter().find(|r| r.bnet_id == subject);
-        let tiers = watch_core::benchmark::subject_tiers(&self.mine, own);
-        watch_core::benchmark::benchmarks(&self.details, &self.ratings, subject, mode, &tiers)
+        let tiers = watch_core::benchmark::subject_tiers(&self.mine);
+        watch_core::benchmark::benchmarks(&self.details, subject, mode, &tiers)
     }
 }
 
@@ -1424,9 +1475,8 @@ pub(crate) async fn player_benchmark(
     let (Some(store), Some(subject)) = (s.store.clone(), subject_id(&player.identity)) else {
         return Json(json!({"enabled":false})).into_response();
     };
-    let current = s.catalog.current_season.get();
     let result = tokio::task::spawn_blocking(move || {
-        let inputs = PeerInputs::read(&store, &subject, mode, current);
+        let inputs = PeerInputs::read(&store, &subject, mode);
         let heroes = inputs.benchmarks(&subject, mode);
         json!({
             "enabled": true,
@@ -1438,7 +1488,7 @@ pub(crate) async fn player_benchmark(
     .await;
     match result {
         Ok(v) => Json(v).into_response(),
-        Err(_) => fail(error("internal", "同侪基准计算失败。 ")).into_response(),
+        Err(_) => fail(error("internal", "同分段基准计算失败。")).into_response(),
     }
 }
 
@@ -1465,8 +1515,6 @@ pub(crate) async fn player_dataset(
         .store
         .clone()
         .map(|c| c as std::sync::Arc<dyn watch_core::StrengthCache>);
-    // "Refresh" asks the upstream for current-season ranks again, not just for pages.
-    plan.refresh_ratings = input.fresh;
     let tracker = input.progress_id.as_ref().map(|id| {
         let p = std::sync::Arc::new(watch_core::Progress::default());
         if let Ok(mut m) = s.progress.lock() {
@@ -1545,6 +1593,84 @@ mod tests {
         );
         assert_eq!(v, json!({"data":[{"name":"test"}]}));
     }
+    #[test]
+    fn a_view_that_stopped_early_is_partial() {
+        let extra = |complete: Option<bool>| {
+            let mut m = Map::new();
+            if let Some(c) = complete {
+                m.insert("complete".into(), json!(c));
+            }
+            m
+        };
+        assert_eq!(
+            completeness_status("sameplay", &extra(Some(true))),
+            "complete"
+        );
+        assert_eq!(
+            completeness_status("sameplay", &extra(Some(false))),
+            "partial"
+        );
+        assert_eq!(
+            completeness_status("summary", &extra(Some(false))),
+            "partial"
+        );
+        assert_eq!(completeness_status("matches", &extra(Some(false))), "page");
+        assert_eq!(completeness_status("matches", &extra(None)), "page");
+        assert_eq!(
+            completeness_status("profile", &extra(None)),
+            "provider_snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn exported_details_come_from_the_local_store_first() {
+        use watch_core::{Policy, SecretsFile, StrengthCache};
+        let dir = std::env::temp_dir().join(format!("watchd-export-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(crate::store::LocalStore::open(&dir).unwrap());
+        let catalog = watch_core::Catalog::default();
+        let rows = normalize::match_list(
+            &json!([{"matchId":"m1","matchRet":1},{"matchId":"m2","matchRet":0}]),
+            Mode::Competitive,
+            &catalog,
+        );
+        let kept = normalize::match_detail(
+            "m1",
+            &json!({"teammateList":[{"name":"A#1","kill":3}]}),
+            Mode::Competitive,
+            Some("7"),
+            &catalog,
+        );
+        store.put_detail("7", &kept, &[]);
+        // Nothing listens on port 9: whatever is not stored cannot be fetched.
+        let client = WatchClient::with_base(
+            SecretsFile { accounts: vec![] },
+            "http://127.0.0.1:9",
+            Policy::default(),
+        )
+        .unwrap();
+        let s = AppState {
+            client: Arc::new(client),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            settings_lock: Arc::new(Mutex::new(())),
+            catalog: Arc::new(catalog),
+            progress: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            store: Some(store),
+            season_checked: Arc::default(),
+            updates: Arc::default(),
+            foreground: Arc::default(),
+            rank_jobs: Arc::default(),
+        };
+        let cache = Mutex::new(HashMap::new());
+        let f = SessionFetcher {
+            client: &s.client,
+            cache: &cache,
+            fresh: false,
+        };
+        let details = details_for(&f, &s, "token", Some("7"), &rows, 20).await;
+        assert_eq!(details.keys().collect::<Vec<_>>(), ["m1"]);
+        assert_eq!(details["m1"], kept);
+    }
+
     #[tokio::test]
     async fn duplicate_views_share_one_upstream_request_and_refresh_bypasses_cache() {
         use axum::{Router, routing::get};
@@ -1631,6 +1757,28 @@ mod tests {
         )
         .await;
         let session = found["session"].as_str().expect("a session").to_string();
+        let searches = || async {
+            s.client
+                .metrics()
+                .await
+                .iter()
+                .filter(|m| m.endpoint == "searchBnetAccount")
+                .count()
+        };
+        // The account's own player comes from its card, not a search.
+        assert_eq!(searches().await, 0);
+        // The same name again, in another spelling: the session is reused, no new lookup.
+        let again = body(
+            search_player(
+                State(s.clone()),
+                Json(SearchInput {
+                    name: format!(" {} ", watch_core::DEMO_NAME.to_uppercase()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(again["session"].as_str(), Some(session.as_str()));
         let ds = body(
             player_dataset(
                 State(s.clone()),
@@ -1668,6 +1816,18 @@ mod tests {
         )
         .await;
         assert_eq!(overview["enabled"], true);
+        // A player from a stored match is reached through that match, not a search.
+        let mate = detail["ir"]["allies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] != watch_core::DEMO_NAME)
+            .expect("a teammate")
+            .clone();
+        let name = mate["name"].as_str().unwrap().to_string();
+        let found = body(search_player(State(s.clone()), Json(SearchInput { name })).await).await;
+        assert_eq!(found["identity"]["bnetId"], mate["bnet_id"], "{found}");
+        assert_eq!(searches().await, 0);
         assert!(overview["listed"].as_u64().unwrap() >= 20);
         assert!(s.client.metrics().await.iter().all(|m| m.status == "demo"));
         let _ = std::fs::remove_dir_all(dir);

@@ -54,7 +54,7 @@ class _PeoplePageState extends State<PeoplePage> {
     }
     if (r.details == 0) {
       return EmptyState(
-        icon: Icons.people_outline,
+        icon: Icons.people_outline_sharp,
         title: tr.people.emptyTitle,
         body: tr.people.emptyBody(mode.label),
         actions: [
@@ -193,7 +193,7 @@ class _List extends StatelessWidget {
                     semanticLabel: [
                       m.name ?? tr.people.anonymous,
                       tr.people.shared(m.shared),
-                    ].join(' · '),
+                    ].join(tr.common.sep),
                     padding: EdgeInsets.symmetric(
                       horizontal: Sp.withinGroup,
                       vertical: context.density.padV,
@@ -236,7 +236,7 @@ class _MateRow extends StatelessWidget {
                   if (m.asEnemy.matches > 0)
                     tr.people.enemyLine(m.asEnemy.matches, _rate(m.asEnemy)),
                   if (m.inParty > 0) tr.people.partyLine(m.inParty),
-                ].join(' · '),
+                ].join(tr.common.sep),
                 style: meta,
               ),
             ],
@@ -322,7 +322,7 @@ class _Duo extends StatelessWidget {
                       fmtDateTime(m.startedAtMs),
                       m.map?.label ?? tr.common.unknownMap,
                       m.sameSide ? tr.people.sameSide : tr.people.otherSide,
-                    ].join(' · '),
+                    ].join(tr.common.sep),
                     padding: EdgeInsets.symmetric(
                       horizontal: Sp.withinGroup,
                       vertical: context.density.padV,
@@ -364,14 +364,12 @@ class _SharedRow extends StatelessWidget {
     final catalog = AppScope.of(context).catalog;
     final c = context.c;
     final meta = Ty.meta.copyWith(color: c.textSecondary);
-    String kda(StatLine s) =>
-        tr.people.kda(fmtInt(s.kills), fmtInt(s.deaths), fmtInt(s.assists));
     Widget side(EntityRef? hero, StatLine s) => Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         NetImage(catalog.heroIcon(hero), size: 24, fallback: hero?.label ?? ''),
         const SizedBox(width: Sp.iconGap),
-        Text(kda(s), style: Ty.num(Ty.body)),
+        Text(fmtEad(s), style: Ty.num(Ty.body)),
       ],
     );
     return Row(
@@ -399,7 +397,7 @@ class _SharedRow extends StatelessWidget {
             [
               m.sameSide ? tr.people.sameSide : tr.people.otherSide,
               if (m.grouped) tr.people.grouped,
-            ].join(' · '),
+            ].join(tr.common.sep),
             style: meta,
           ),
         ),

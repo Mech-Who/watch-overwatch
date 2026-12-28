@@ -71,6 +71,11 @@ class PlayerWorkspace extends ChangeNotifier {
   String? _session;
   Json? identity;
 
+  /// The lookup under way, shared by every load that needs a session meanwhile: at
+  /// start several pages ask at once, and they wait for one lookup instead of each
+  /// sending their own.
+  Future<String>? _lookup;
+
   final matches = <Mode, Load<PlayerDataset>>{};
   final competitive = Load<CareerSnapshot>();
   final trend = <Mode, Load<List<SeasonPoint>>>{};
@@ -211,13 +216,9 @@ class PlayerWorkspace extends ChangeNotifier {
 
   bool _closed = false;
 
-  /// Matches of a mode still waiting for their players' ranks to be looked up in the
-  /// background; absent when nothing is running.
-  final prepareRemaining = <Mode, int>{};
+  /// The background rank job of each mode while it runs; absent when nothing does.
+  final prepareJobs = <Mode, RankJob>{};
   final _preparing = <Mode>{};
-
-  /// Whether the background rank job of a mode is giving way to another query.
-  final preparePaused = <Mode>{};
 
   /// After the list has been updated, has the service take the rank snapshots of the
   /// newest matches in the background, and follows it: the job gives way to every other
@@ -229,12 +230,7 @@ class PlayerWorkspace extends ChangeNotifier {
         (s) => app.api.startRankJob(s, mode),
       );
       while (!_closed && job != null && !job.finished) {
-        prepareRemaining[mode] = job.remaining;
-        if (job.paused) {
-          preparePaused.add(mode);
-        } else {
-          preparePaused.remove(mode);
-        }
+        prepareJobs[mode] = job;
         notifyListeners();
         await Future<void>.delayed(const Duration(milliseconds: 1500));
         job = await _call<RankJob?>((s) => app.api.rankJob(s, mode));
@@ -243,8 +239,7 @@ class PlayerWorkspace extends ChangeNotifier {
       // A nicety: whatever is missing is looked up when it is needed.
     } finally {
       _preparing.remove(mode);
-      prepareRemaining.remove(mode);
-      preparePaused.remove(mode);
+      prepareJobs.remove(mode);
       if (!_closed) notifyListeners();
     }
   }
@@ -253,8 +248,12 @@ class PlayerWorkspace extends ChangeNotifier {
 
   // ---- Session ---------------------------------------------------------------
 
-  Future<String> ensureSession() async {
-    if (_session != null) return _session!;
+  Future<String> ensureSession() {
+    if (_session != null) return Future.value(_session!);
+    return _lookup ??= _lookUp().whenComplete(() => _lookup = null);
+  }
+
+  Future<String> _lookUp() async {
     final r = await app.api.search(name);
     _session = r.session;
     identity = r.identity;
@@ -849,6 +848,10 @@ class AppState extends ChangeNotifier {
   /// Whether the sample player can be opened: this build has it and so does the service.
   bool get demoAvailable => demoBuild && server?['demo'] != false;
   bool get anyAccountReady => accounts.any((a) => a['status'] == 'ready');
+
+  /// The sample player is on screen: it needs no account, so no account warning shows.
+  bool get viewingSample =>
+      current?.name.toLowerCase() == tr.shell.sampleName.toLowerCase();
 
   // ---- Boot -------------------------------------------------------------------
 
